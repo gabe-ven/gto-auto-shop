@@ -8,21 +8,20 @@ import { btnFilledGold, btnOutlineNavy, inputStyle, wizardLead, modalBodyStyle, 
 
 type Flow = 'choose' | 'oil-lookup' | 'oil-active' | 'oil-ready' | 'repair-lookup' | 'repair-loading' | 'repair-status' | 'repair-notfound';
 
-const STATUS_ORDER = ['received', 'reviewing', 'in_repair', 'ready', 'completed'] as const;
-type TicketStatus = typeof STATUS_ORDER[number];
+const STATUS_ORDER = ['new', 'reviewing', 'in_repair', 'ready', 'completed'] as const;
+
+const STATUS_MAP: Record<string, { label: string; icon: string }> = {
+  new:       { label: "Received — we'll be in touch soon",            icon: 'inbox' },
+  reviewing: { label: "Under Review — our mechanic is looking at it", icon: 'clipboard-list' },
+  in_repair: { label: "In Progress — your car is being worked on",    icon: 'wrench' },
+  ready:     { label: "Ready for Pickup!",                            icon: 'badge-check' },
+  completed: { label: "Completed",                                    icon: 'check-circle' },
+};
 
 interface TrackResult {
-  id: string;
-  status: TicketStatus;
-  year: string;
-  make: string;
-  model: string;
-  licensePlate: string | null;
-  issues: string[];
-  assignedTo: string | null;
-  appointmentDate: string | null;
-  appointmentTime: string | null;
-  customerName: string;
+  ticket_number: string;
+  status: string;
+  notes?: string;
 }
 
 const STAGES = [
@@ -39,7 +38,10 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
   const [repairLookup, setRepairLookup] = useState({ ticketId: '', contact: '' });
   const [repairResult, setRepairResult] = useState<TrackResult | null>(null);
   const [remaining, setRemaining] = useState(38 * 60 + 22);
-  const [demoState, setDemoState] = useState('active');
+  const [loading, setLoading] = useState(false);
+  const [lookupError, setLookupError] = useState('');
+  const [totalSeconds, setTotalSeconds] = useState(45 * 60);
+  const [adjustmentMins, setAdjustmentMins] = useState(0);
 
   useEffect(() => {
     if (!open) {
@@ -49,17 +51,20 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
         setRepairLookup({ ticketId: '', contact: '' });
         setRepairResult(null);
         setRemaining(38 * 60 + 22);
-        setDemoState('active');
+        setLoading(false);
+        setLookupError('');
+        setTotalSeconds(45 * 60);
+        setAdjustmentMins(0);
       }, 250);
       return () => clearTimeout(t);
     }
   }, [open]);
 
   useEffect(() => {
-    if (flow !== 'oil-active' || demoState === 'ready') return;
+    if (flow !== 'oil-active') return;
     const id = setInterval(() => setRemaining(r => Math.max(0, r - 1)), 1000);
     return () => clearInterval(id);
-  }, [flow, demoState]);
+  }, [flow]);
 
   const goBack = () => {
     if (flow === 'oil-lookup' || flow === 'repair-lookup') setFlow('choose');
@@ -68,22 +73,71 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
     else if (flow === 'repair-loading') setFlow('repair-lookup');
   };
 
+  const handleOilLookup = async () => {
+    setLoading(true);
+    setLookupError('');
+    try {
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_DASHBOARD_API_URL}/api/oil-changes/track`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            shop_id: process.env.NEXT_PUBLIC_SHOP_ID,
+            license_plate: oilLookup.plate,
+            phone: oilLookup.phone,
+          }),
+        }
+      );
+      const json = await res.json();
+      const record = json.data ?? json;
+      if (res.status === 404) {
+        setLookupError('No record found. Check your plate and phone number.');
+        setLoading(false);
+        return;
+      }
+      if (!res.ok) {
+        setLookupError('Something went wrong. Please try again.');
+        setLoading(false);
+        return;
+      }
+      if (record.status === 'ready') {
+        setFlow('oil-ready');
+      } else {
+        const eta = new Date(record.started_at).getTime()
+          + (record.estimated_minutes + record.adjustment_minutes) * 60000;
+        const secs = Math.max(0, Math.floor((eta - Date.now()) / 1000));
+        const total = (record.estimated_minutes + record.adjustment_minutes) * 60;
+        setRemaining(secs);
+        setTotalSeconds(total > 0 ? total : 45 * 60);
+        setAdjustmentMins(record.adjustment_minutes ?? 0);
+        setFlow('oil-active');
+      }
+    } catch {
+      setLookupError('Something went wrong. Please try again.');
+    }
+    setLoading(false);
+  };
+
   const handleRepairLookup = async () => {
     if (!repairLookup.ticketId.trim() || !repairLookup.contact.trim()) return;
     setFlow('repair-loading');
     try {
-      const res = await fetch('/api/track', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticketId: repairLookup.ticketId.trim(), contact: repairLookup.contact.trim() }),
+      const params = new URLSearchParams({
+        ticket_number: repairLookup.ticketId.trim(),
+        phone: repairLookup.contact.trim(),
+        shop_id: process.env.NEXT_PUBLIC_SHOP_ID ?? 'gto-auto-shop',
       });
-      const data = await res.json();
-      if (data.found) {
-        setRepairResult(data.ticket);
-        setFlow('repair-status');
-      } else {
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_DASHBOARD_API_URL}/api/tickets/status?${params}`
+      );
+      if (res.status === 404) {
         setFlow('repair-notfound');
+        return;
       }
+      const json = await res.json();
+      setRepairResult(json.data ?? json);
+      setFlow('repair-status');
     } catch {
       setFlow('repair-notfound');
     }
@@ -159,13 +213,11 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
                   style={inputStyle} />
               </Field>
             </div>
-            <div style={{ marginTop: 22, padding: '12px 14px', background: '#F5F5F5', border: '1px dashed #D8CFBC', borderRadius: 4, fontFamily: 'Inter,sans-serif', fontSize: 12.5, color: '#666666', lineHeight: 1.5 }}>
-              <strong style={{ color: '#111111' }}>Demo:</strong> Click "Find My Car" with anything — the next screens show a live-updating countdown timer.
-            </div>
+            {lookupError && <p style={{ color: '#B23A3A', fontFamily: 'Inter,sans-serif', fontSize: 14, marginTop: 14 }}>{lookupError}</p>}
           </div>
           <div style={modalFooterStyle}>
             <span />
-            <button onClick={() => setFlow('oil-active')} style={{ ...btnFilledGold, padding: '12px 22px', fontSize: 13 }}>
+            <button onClick={handleOilLookup} disabled={loading} style={{ ...btnFilledGold, padding: '12px 22px', fontSize: 13 }}>
               Find My Car <ArrowRight size={14} style={{ marginLeft: 8, verticalAlign: '-2px' }} />
             </button>
           </div>
@@ -187,24 +239,15 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
               </div>
             </div>
 
-            <CountdownRing seconds={remaining} totalSeconds={45 * 60} />
+            <CountdownRing seconds={remaining} totalSeconds={totalSeconds} />
 
             <div style={{ textAlign: 'center', marginTop: 22, fontFamily: "'Barlow Condensed',sans-serif", fontSize: 16, fontWeight: 600, color: '#111111', letterSpacing: '0.16em', textTransform: 'uppercase' }}>
               <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#D11220', marginRight: 10, verticalAlign: '2px', animation: 'pulse-dot 1.6s infinite' }} />
               Your car is being serviced
             </div>
 
-            {demoState === 'early' && <div style={adjustmentNote('#1F7A47')}>⏱ Your car will be ready 10 mins early.</div>}
-            {demoState === 'delayed' && <div style={adjustmentNote('#B23A3A')}>⚠️ Delayed by 20 mins — we'll text you when ready.</div>}
-
-            <div style={{ marginTop: 22, padding: '12px 14px', background: '#F8F8F8', border: '1px dashed #D8CFBC', borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontFamily: "'Barlow Condensed',sans-serif", fontSize: 11, fontWeight: 600, letterSpacing: '0.18em', textTransform: 'uppercase', color: '#666666' }}>
-              <span>Demo state:</span>
-              <div style={{ display: 'inline-flex', gap: 6 }}>
-                {[{ id: 'active', label: 'Active' }, { id: 'early', label: 'Early' }, { id: 'delayed', label: 'Delayed' }, { id: 'ready', label: 'Ready' }].map(s => (
-                  <button key={s.id} onClick={() => { if (s.id === 'ready') setFlow('oil-ready'); else setDemoState(s.id); }} style={{ padding: '6px 12px', background: demoState === s.id ? '#111111' : '#FFFFFF', color: demoState === s.id ? '#D11220' : '#111111', border: '1px solid #E5E5E5', borderRadius: 3, cursor: 'pointer', fontFamily: "'Barlow Condensed',sans-serif", fontWeight: 600, fontSize: 11, letterSpacing: '0.14em', textTransform: 'uppercase' }}>{s.label}</button>
-                ))}
-              </div>
-            </div>
+            {adjustmentMins < 0 && <div style={adjustmentNote('#1F7A47')}>⏱ Your car will be ready {Math.abs(adjustmentMins)} mins early.</div>}
+            {adjustmentMins > 0 && <div style={adjustmentNote('#B23A3A')}>⚠️ Delayed by {adjustmentMins} mins — we'll text you when ready.</div>}
 
             <ShopCard />
           </div>
@@ -234,16 +277,16 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
       {flow === 'repair-lookup' && (
         <>
           <div style={modalBodyStyle}>
-            <p style={wizardLead}>Enter your ticket ID and email or phone to pull up your repair status.</p>
+            <p style={wizardLead}>Enter your ticket number and phone to pull up your repair status.</p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 18 }}>
-              <Field label="Ticket ID" full>
-                <input type="text" placeholder="e.g. CCAR-1748000000000"
+              <Field label="Ticket Number" full>
+                <input type="text" placeholder="e.g. GAS-1748000000000"
                   value={repairLookup.ticketId}
-                  onChange={e => setRepairLookup({ ...repairLookup, ticketId: e.target.value })}
+                  onChange={e => setRepairLookup({ ...repairLookup, ticketId: e.target.value.toUpperCase() })}
                   style={{ ...inputStyle, letterSpacing: '0.08em', fontFamily: 'ui-monospace,monospace', fontWeight: 600 }} />
               </Field>
-              <Field label="Email or last 7 digits of phone" full>
-                <input type="text" placeholder="you@email.com or 580-0204"
+              <Field label="Phone (for verification)" full>
+                <input type="tel" placeholder="(530) 555-0100"
                   value={repairLookup.contact}
                   onChange={e => setRepairLookup({ ...repairLookup, contact: e.target.value })}
                   style={inputStyle} />
@@ -302,26 +345,23 @@ export default function TrackMyCarModal({ open, onClose }: { open: boolean; onCl
 }
 
 function RepairStatusView({ ticket }: { ticket: TrackResult }) {
-  const stageIdx = STATUS_ORDER.indexOf(ticket.status);
+  const stageIdx = STATUS_ORDER.indexOf(ticket.status as typeof STATUS_ORDER[number]);
   const active = STAGES[stageIdx] ?? STAGES[0];
+  const statusEntry = STATUS_MAP[ticket.status] ?? { label: ticket.status, icon: 'wrench' };
   const progressPct = stageIdx / (STAGES.length - 1);
 
   return (
     <div style={modalBodyStyle}>
-      {/* Vehicle header */}
+      {/* Ticket header */}
       <div style={{ padding: '14px 16px', background: '#F5F5F5', border: '1px solid #E5E5E5', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 12, marginBottom: 22 }}>
         <Car size={22} style={{ color: '#D11220' }} />
         <div>
           <div style={{ fontFamily: "'Barlow Condensed',sans-serif", fontSize: 11, fontWeight: 600, color: '#D11220', letterSpacing: '0.22em', textTransform: 'uppercase' }}>
-            {ticket.id}
+            Ticket
           </div>
-          <div style={{ fontFamily: "'Barlow Condensed',sans-serif", fontWeight: 700, fontSize: 17, color: '#111111', marginTop: 2 }}>
-            {ticket.year} {ticket.make} {ticket.model}
-            {ticket.licensePlate && <> · <span style={{ fontFamily: 'ui-monospace,monospace', fontWeight: 600 }}>{ticket.licensePlate}</span></>}
+          <div style={{ fontFamily: 'ui-monospace,monospace', fontWeight: 700, fontSize: 17, color: '#111111', marginTop: 2 }}>
+            {ticket.ticket_number}
           </div>
-          {ticket.customerName && (
-            <div style={{ fontFamily: 'Inter,sans-serif', fontSize: 13, color: '#666666', marginTop: 2 }}>{ticket.customerName}</div>
-          )}
         </div>
       </div>
 
@@ -347,18 +387,17 @@ function RepairStatusView({ ticket }: { ticket: TrackResult }) {
 
       {/* Status message */}
       <div style={{ background: '#111111', color: '#F5F5F5', borderRadius: 8, padding: '20px 22px', display: 'flex', gap: 14, alignItems: 'flex-start', borderLeft: '4px solid #D11220' }}>
-        <DynamicIcon name={active.icon} size={22} style={{ color: '#D11220', flexShrink: 0, marginTop: 2 }} />
+        <DynamicIcon name={statusEntry.icon} size={22} style={{ color: '#D11220', flexShrink: 0, marginTop: 2 }} />
         <div>
           <div style={{ fontFamily: "'Barlow Condensed',sans-serif", color: '#D11220', fontSize: 11, fontWeight: 700, letterSpacing: '0.28em', textTransform: 'uppercase', marginBottom: 6 }}>Status update</div>
-          <div style={{ fontFamily: 'Inter,sans-serif', fontSize: 15, lineHeight: 1.55, color: '#F5F5F5' }}>{active.msg}</div>
+          <div style={{ fontFamily: 'Inter,sans-serif', fontSize: 15, lineHeight: 1.55, color: '#F5F5F5' }}>{statusEntry.label}</div>
         </div>
       </div>
 
-      {/* Appointment info */}
-      {(ticket.appointmentDate || ticket.appointmentTime) && (
-        <div style={{ marginTop: 14, padding: '12px 16px', background: '#F5F5F5', border: '1px solid #E5E5E5', borderRadius: 6, fontFamily: 'Inter,sans-serif', fontSize: 13.5, color: '#333333' }}>
-          <span style={{ fontFamily: "'Barlow Condensed',sans-serif", fontWeight: 700, fontSize: 11, letterSpacing: '0.22em', textTransform: 'uppercase', color: '#D11220', marginRight: 8 }}>Appointment</span>
-          {ticket.appointmentDate}{ticket.appointmentDate && ticket.appointmentTime ? ' · ' : ''}{ticket.appointmentTime}
+      {/* Shop note */}
+      {ticket.notes && (
+        <div style={{ marginTop: 14, padding: '12px 16px', background: '#FFFBEA', border: '1px solid #F5E68A', borderLeft: '4px solid #D11220', borderRadius: 6, fontFamily: 'Inter,sans-serif', fontSize: 13.5, color: '#333333' }}>
+          {ticket.notes}
         </div>
       )}
 

@@ -1,32 +1,23 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
-import { X, Car, MapPin, Phone, Clock } from "lucide-react";
-import type { TicketStatus } from "./AdminSection/types/admin";
+import { useState } from "react";
+import { X, Car, MapPin, Phone } from "lucide-react";
 
 type Phase = "lookup" | "loading" | "found" | "not_found";
 
-const STATUS_CONFIG: Record<TicketStatus, { label: string; message: string; step: number }> = {
-  received:   { label: "Received",   message: "We've got your vehicle on our schedule. We'll review it shortly and reach out with any questions.", step: 1 },
-  reviewing:  { label: "Reviewing",  message: "Our technician is reviewing your vehicle now. We'll have a diagnosis and estimate for you soon.", step: 2 },
-  in_repair:  { label: "In Repair",  message: "Your vehicle is in the bay — our team is actively working on it. We'll call when it's ready.", step: 3 },
-  ready:      { label: "Ready!",     message: "Your vehicle is ready for pickup! Stop by anytime during business hours.", step: 4 },
-  completed:  { label: "Completed",  message: "Service complete. Thank you for choosing GTO Auto Shop!", step: 4 },
+const STATUS_MAP: Record<string, { label: string; icon: string; step: number; message: string }> = {
+  new:        { label: "Received",    icon: "inbox",          step: 1, message: "Received — we'll be in touch soon" },
+  reviewing:  { label: "Reviewing",   icon: "clipboard-list", step: 2, message: "Under Review — our mechanic is looking at it" },
+  in_repair:  { label: "In Progress", icon: "wrench",         step: 3, message: "In Progress — your car is being worked on" },
+  ready:      { label: "Ready!",      icon: "badge-check",    step: 4, message: "Ready for Pickup!" },
+  completed:  { label: "Completed",   icon: "check-circle",   step: 4, message: "Completed" },
 };
 
-const ACTIVE_STATUSES: TicketStatus[] = ["received", "reviewing", "in_repair", "ready"];
+const ACTIVE_STATUSES = ["new", "reviewing", "in_repair", "ready"];
 
 interface TicketResult {
-  id: string;
-  status: TicketStatus;
-  year: string;
-  make: string;
-  model: string;
-  licensePlate: string | null;
-  issues: string[];
-  assignedTo: string | null;
-  appointmentDate: string | null;
-  appointmentTime: string | null;
-  customerName: string;
+  ticket_number: string;
+  status: string;
+  notes?: string;
 }
 
 export function TrackRepairModal({ onClose }: { onClose: () => void }) {
@@ -35,43 +26,31 @@ export function TrackRepairModal({ onClose }: { onClose: () => void }) {
   const [contact, setContact] = useState("");
   const [ticket, setTicket] = useState<TicketResult | null>(null);
   const [error, setError] = useState("");
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  useEffect(() => {
-    return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, []);
 
   async function lookup() {
     if (!ticketId.trim() || !contact.trim()) { setError("Please enter your ticket ID and email or phone."); return; }
     setError("");
     setPhase("loading");
     try {
-      const res = await fetch("/api/track", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ticketId: ticketId.trim().toUpperCase(), contact: contact.trim() }),
+      const params = new URLSearchParams({
+        ticket_number: ticketId.trim().toUpperCase(),
+        phone: contact.trim(),
+        shop_id: process.env.NEXT_PUBLIC_SHOP_ID ?? 'gto-auto-shop',
       });
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_DASHBOARD_API_URL}/api/tickets/status?${params}`
+      );
+      if (res.status === 404) { setPhase("not_found"); return; }
       const data = await res.json();
-      if (!data.found) { setPhase("not_found"); return; }
-      setTicket(data.ticket);
+      const record = data.data ?? data;
+      setTicket(record);
       setPhase("found");
-      if (ACTIVE_STATUSES.includes(data.ticket.status)) {
-        pollRef.current = setInterval(async () => {
-          const r2 = await fetch("/api/track", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ticketId: ticketId.trim().toUpperCase(), contact: contact.trim() }),
-          });
-          const d2 = await r2.json();
-          if (d2.found) setTicket(d2.ticket);
-        }, 20000);
-      }
     } catch {
       setPhase("not_found");
     }
   }
 
-  const config = ticket ? STATUS_CONFIG[ticket.status] : null;
-  const vehicleLabel = ticket ? [ticket.year, ticket.make, ticket.model].filter(Boolean).join(" ") : "";
+  const config = ticket ? (STATUS_MAP[ticket.status] ?? { label: ticket.status, icon: "wrench", step: 1, message: ticket.status }) : null;
 
   return (
     <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
@@ -170,41 +149,18 @@ export function TrackRepairModal({ onClose }: { onClose: () => void }) {
                 <p className="text-sm text-neutral-600">{config.message}</p>
               </div>
 
-              {/* Vehicle */}
+              {/* Ticket number */}
               <div className="flex items-center gap-3 text-sm">
                 <Car className="w-4 h-4 text-neutral-400 flex-shrink-0" />
                 <div>
-                  <div className="font-semibold">{vehicleLabel}</div>
-                  {ticket.licensePlate && <div className="text-xs text-neutral-400 font-mono">Plate: {ticket.licensePlate}</div>}
+                  <div className="font-semibold font-mono">{ticket.ticket_number}</div>
                 </div>
               </div>
 
-              {/* Issues */}
-              {ticket.issues.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {ticket.issues.map((issue) => (
-                    <span key={issue} className={`px-2 py-1 rounded text-xs font-mono ${
-                      config.step >= 3 ? "bg-[#27bcd9]/10 text-[#27bcd9]" : "bg-neutral-100 text-neutral-600"
-                    }`}>{issue}</span>
-                  ))}
-                </div>
-              )}
-
-              {/* Tech + appointment */}
-              {(ticket.assignedTo || ticket.appointmentDate) && (
-                <div className="space-y-1.5 text-sm">
-                  {ticket.assignedTo && (
-                    <div className="flex items-center gap-2 text-neutral-600">
-                      <span className="text-xs font-mono uppercase tracking-widest text-neutral-400">Tech:</span>
-                      {ticket.assignedTo}
-                    </div>
-                  )}
-                  {ticket.appointmentDate && (
-                    <div className="flex items-center gap-2 text-neutral-600">
-                      <Clock className="w-3.5 h-3.5 text-neutral-400" />
-                      {ticket.appointmentDate} {ticket.appointmentTime && `at ${ticket.appointmentTime}`}
-                    </div>
-                  )}
+              {/* Shop note */}
+              {ticket.notes && (
+                <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-3 text-sm text-neutral-600">
+                  {ticket.notes}
                 </div>
               )}
 
@@ -216,7 +172,7 @@ export function TrackRepairModal({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
 
-              <button onClick={() => { setPhase("lookup"); setTicket(null); if (pollRef.current) clearInterval(pollRef.current); }}
+              <button onClick={() => { setPhase("lookup"); setTicket(null); }}
                 className="w-full py-2.5 border border-neutral-200 text-sm text-neutral-500 rounded-lg hover:bg-neutral-50 transition-colors font-mono">
                 Look Up Another Ticket
               </button>
